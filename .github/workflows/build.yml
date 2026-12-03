@@ -1,0 +1,95 @@
+name: Build Windows app
+
+# Runs on every push of a version tag (e.g. v1.0.0) and publishes a GitHub Release
+# with a ready-to-run zip that already contains the fast speech models.
+# Can also be started manually from the Actions tab (the zip is then kept as a build artifact).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build SwearGuard.exe
+        run: >
+          pyinstaller --noconfirm --onedir --windowed
+          --name SwearGuard --icon assets/icon.ico
+          --collect-all vosk --hidden-import pystray._win32
+          swearguard.pyw
+
+      - name: Bundle the fast speech models
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $models = @(
+            'vosk-model-small-uk-v3-nano',
+            'vosk-model-small-ru-0.22',
+            'vosk-model-small-en-us-0.15',
+            'vosk-model-small-fr-0.22'
+          )
+          $dest = 'dist/SwearGuard/models'
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          foreach ($m in $models) {
+            Write-Host "Downloading $m"
+            Invoke-WebRequest "https://alphacephei.com/vosk/models/$m.zip" -OutFile "$m.zip"
+            $tmp = "tmp_$m"
+            Expand-Archive "$m.zip" -DestinationPath $tmp -Force
+            $root = $null
+            if ((Test-Path "$tmp/conf") -or (Test-Path "$tmp/am")) { $root = Get-Item $tmp }
+            else {
+              $root = Get-ChildItem $tmp -Recurse -Directory |
+                Where-Object { (Test-Path (Join-Path $_.FullName 'conf')) -or (Test-Path (Join-Path $_.FullName 'am')) } |
+                Select-Object -First 1
+            }
+            if (-not $root) { throw "No model found inside $m.zip" }
+            Move-Item $root.FullName "$dest/$m"
+          }
+          Get-ChildItem $dest
+
+      - name: Check that every bundled model loads
+        run: >
+          python -c "import os, vosk;
+          d='dist/SwearGuard/models';
+          [vosk.KaldiRecognizer(vosk.Model(os.path.join(d, m)), 16000) for m in os.listdir(d)];
+          print('models OK:', os.listdir(d))"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item README.md, THIRD_PARTY_NOTICES.md dist/SwearGuard/
+          7z a -tzip SwearGuard-windows.zip ./dist/SwearGuard | Out-Null
+          Get-Item SwearGuard-windows.zip | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwearGuard-windows
+          path: SwearGuard-windows.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SwearGuard-windows.zip
+          body: |
+            **Download `SwearGuard-windows.zip` below, unzip it anywhere and run `SwearGuard.exe`.**
+            No installation, no Python, no internet needed: the fast models for Ukrainian,
+            Russian, English and French are included.
+
+            Windows may show "Windows protected your PC" because the app isn't code-signed:
+            click **More info → Run anyway**.
